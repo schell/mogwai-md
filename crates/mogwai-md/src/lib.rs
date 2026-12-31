@@ -27,9 +27,97 @@ mod builder;
 mod inline;
 mod slug;
 
-pub use builder::{append_children, children, default_options};
+pub use builder::{append_children, children, children_with_resolver, default_options};
 
 use mogwai::prelude::*;
+use std::sync::Arc;
+
+/// The kind of URL-bearing node the parser is building.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkKind {
+    /// An `<a>` element.
+    Link,
+    /// An `<img>` element.
+    Image,
+}
+
+/// How the host wants a link to behave.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LinkDisposition {
+    /// Apply mogwai-md's normal internal/external detection to the
+    /// rewritten URL.
+    #[default]
+    Auto,
+    /// An in-page or same-document link. No external attributes.
+    InPage,
+    /// An external link. Gets `rel="nofollow noopener"` and
+    /// `target="_blank"`.
+    External,
+    /// A link the host application intercepts itself. No external
+    /// attributes are added.
+    App,
+}
+
+/// One resolved URL plus the attributes the host wants on the node.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkRewrite {
+    /// The URL to place in `href` or `src`.
+    pub url: String,
+    /// The link's behavior.
+    pub disposition: LinkDisposition,
+    /// Extra attributes set on the node after `href`/`src` and `title`.
+    pub attributes: Vec<(String, String)>,
+}
+
+impl LinkRewrite {
+    /// A rewrite with automatic external detection.
+    pub fn new(url: impl Into<String>) -> Self {
+        Self {
+            url: url.into(),
+            disposition: LinkDisposition::Auto,
+            attributes: Vec::new(),
+        }
+    }
+
+    /// An application-intercepted link. The host handles clicks.
+    pub fn app(url: impl Into<String>) -> Self {
+        Self {
+            url: url.into(),
+            disposition: LinkDisposition::App,
+            attributes: Vec::new(),
+        }
+    }
+
+    /// An in-page link that must not get external attributes.
+    pub fn in_page(url: impl Into<String>) -> Self {
+        Self {
+            url: url.into(),
+            disposition: LinkDisposition::InPage,
+            attributes: Vec::new(),
+        }
+    }
+
+    /// An external link that always gets external attributes.
+    pub fn external(url: impl Into<String>) -> Self {
+        Self {
+            url: url.into(),
+            disposition: LinkDisposition::External,
+            attributes: Vec::new(),
+        }
+    }
+
+    /// Add one attribute to the rewritten node.
+    pub fn with_attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.attributes.push((name.into(), value.into()));
+        self
+    }
+}
+
+/// Host hook for rewriting link and image URLs while building the view
+/// tree. Returning `None` leaves mogwai-md's default handling in place.
+pub trait LinkResolver {
+    fn resolve(&self, kind: LinkKind, url: &str) -> Option<LinkRewrite>;
+}
 
 /// A read-only markdown rendering widget.
 ///
@@ -46,6 +134,9 @@ pub struct Markdown<V: View> {
     /// Top-level block elements appended to `root`. Tracked so
     /// [`Markdown::set_source`] can remove them by identity before rebuilding.
     blocks: Vec<V::Element>,
+    /// Optional host URL rewriter, retained so rebuilds use the same
+    /// resolution rules as the initial render.
+    resolver: Option<Arc<dyn LinkResolver>>,
 }
 
 impl<V: View> Markdown<V> {
@@ -59,13 +150,27 @@ impl<V: View> Markdown<V> {
 
     /// Render the given markdown source with the given parser options.
     pub fn new_with(src: &str, opts: pulldown_cmark::Options) -> Self {
+        Self::new_with_resolver(src, opts, None)
+    }
+
+    /// Render with a host link resolver. The resolver is retained and
+    /// reused by [`Markdown::set_source`] and [`Markdown::set_source_with`].
+    pub fn new_with_resolver(
+        src: &str,
+        opts: pulldown_cmark::Options,
+        resolver: Option<Arc<dyn LinkResolver>>,
+    ) -> Self {
         let root = V::Element::new("div");
         root.set_property("class", "mogwai-md");
-        let blocks = builder::children::<V>(src, opts);
+        let blocks = builder::children_with_resolver::<V>(src, opts, resolver.as_deref());
         for block in &blocks {
             root.append_child(block);
         }
-        Self { root, blocks }
+        Self {
+            root,
+            blocks,
+            resolver,
+        }
     }
 
     /// Replace the rendered content with a new markdown source.
@@ -82,7 +187,7 @@ impl<V: View> Markdown<V> {
         for block in &self.blocks {
             self.root.remove_child(block);
         }
-        self.blocks = builder::children::<V>(src, opts);
+        self.blocks = builder::children_with_resolver::<V>(src, opts, self.resolver.as_deref());
         for block in &self.blocks {
             self.root.append_child(block);
         }

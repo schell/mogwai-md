@@ -35,17 +35,29 @@ pub fn append_children<V: View>(parent: &V::Element, src: &str, opts: pulldown_c
 /// `<ul>`/`<ol>`, `<blockquote>`, `<pre>`, `<table>`, `<hr>`, etc). Inline
 /// content is nested inside the block that contains it.
 pub fn children<V: View>(src: &str, opts: pulldown_cmark::Options) -> Vec<V::Element> {
+    children_with_resolver::<V>(src, opts, None)
+}
+
+/// Parse `src` with `opts` and return the top-level block elements,
+/// rewriting link and image URLs through `resolver`.
+pub fn children_with_resolver<V: View>(
+    src: &str,
+    opts: pulldown_cmark::Options,
+    resolver: Option<&dyn crate::LinkResolver>,
+) -> Vec<V::Element> {
     let parser = pulldown_cmark::Parser::new_ext(src, opts);
-    let mut walker = Walker::<V>::new();
+    let mut walker = Walker::<V>::new(resolver);
     for event in parser {
         walker.handle(event);
     }
     walker.top_level
 }
 
-struct Walker<V: View> {
+struct Walker<'a, V: View> {
     /// Completed top-level block elements, in document order.
     top_level: Vec<V::Element>,
+    /// Optional host URL rewriter for link and image nodes.
+    resolver: Option<&'a dyn crate::LinkResolver>,
     /// Stack of open block/inline elements. The top is the element that the
     /// next text/inline event should append to.
     stack: Vec<V::Element>,
@@ -60,10 +72,11 @@ struct Walker<V: View> {
     table_column: usize,
 }
 
-impl<V: View> Walker<V> {
-    fn new() -> Self {
+impl<'a, V: View> Walker<'a, V> {
+    fn new(resolver: Option<&'a dyn crate::LinkResolver>) -> Self {
         Self {
             top_level: Vec::new(),
+            resolver,
             stack: Vec::new(),
             image_alt: None,
             heading_text: None,
@@ -152,27 +165,18 @@ impl<V: View> Walker<V> {
             Tag::Link {
                 dest_url, title, ..
             } => {
-                let el = V::Element::new("a");
-                el.set_property("href", dest_url.as_ref());
-                let title = title.as_ref().to_string();
-                if !title.is_empty() {
-                    el.set_property("title", title);
-                }
-                if is_external_url(dest_url.as_ref()) {
-                    el.set_property("rel", "nofollow noopener");
-                    el.set_property("target", "_blank");
-                }
-                el
+                let rewrite = self.resolver.and_then(|resolver| {
+                    resolver.resolve(crate::LinkKind::Link, dest_url.as_ref())
+                });
+                link_element::<V>(dest_url.as_ref(), title.as_ref(), rewrite)
             }
             Tag::Image {
                 dest_url, title, ..
             } => {
-                let el = V::Element::new("img");
-                el.set_property("src", dest_url.as_ref());
-                let title = title.as_ref().to_string();
-                if !title.is_empty() {
-                    el.set_property("title", title);
-                }
+                let rewrite = self.resolver.and_then(|resolver| {
+                    resolver.resolve(crate::LinkKind::Image, dest_url.as_ref())
+                });
+                let el = image_element::<V>(dest_url.as_ref(), title.as_ref(), rewrite);
                 self.image_alt = Some(String::new());
                 el
             }
@@ -349,6 +353,58 @@ fn alignment_css(align: &Alignment) -> Option<&'static str> {
     }
 }
 
+/// Build an `<a>` element, applying the host rewrite and the external-link
+/// attributes implied by its disposition.
+fn link_element<V: View>(
+    url: &str,
+    title: &str,
+    rewrite: Option<crate::LinkRewrite>,
+) -> V::Element {
+    let el = url_element::<V>("a", "href", url, title, rewrite.as_ref());
+    let external = match rewrite.as_ref().map(|rewrite| rewrite.disposition) {
+        Some(crate::LinkDisposition::External) => true,
+        Some(crate::LinkDisposition::InPage | crate::LinkDisposition::App) => false,
+        Some(crate::LinkDisposition::Auto) | None => {
+            is_external_url(rewrite.as_ref().map_or(url, |rewrite| rewrite.url.as_str()))
+        }
+    };
+    if external {
+        el.set_property("rel", "nofollow noopener");
+        el.set_property("target", "_blank");
+    }
+    el
+}
+
+/// Build an `<img>` element, applying the host rewrite.
+fn image_element<V: View>(
+    url: &str,
+    title: &str,
+    rewrite: Option<crate::LinkRewrite>,
+) -> V::Element {
+    url_element::<V>("img", "src", url, title, rewrite.as_ref())
+}
+
+fn url_element<V: View>(
+    tag: &str,
+    url_attribute: &str,
+    url: &str,
+    title: &str,
+    rewrite: Option<&crate::LinkRewrite>,
+) -> V::Element {
+    let el = V::Element::new(tag);
+    let resolved = rewrite.map_or(url, |rewrite| rewrite.url.as_str());
+    el.set_property(url_attribute, resolved);
+    if !title.is_empty() {
+        el.set_property("title", title);
+    }
+    if let Some(rewrite) = rewrite {
+        for (name, value) in &rewrite.attributes {
+            el.set_property(name, value.clone());
+        }
+    }
+    el
+}
+
 /// True if `url` is an absolute URL (has a scheme), indicating it points
 /// outside the current document.
 fn is_external_url(url: &str) -> bool {
@@ -441,6 +497,66 @@ mod test {
         assert!(html.contains(r##"href="#beads/schell-l83""##));
         assert!(!html.contains("target="));
         assert!(!html.contains("rel="));
+    }
+
+    struct AppResolver;
+
+    impl crate::LinkResolver for AppResolver {
+        fn resolve(&self, kind: crate::LinkKind, url: &str) -> Option<crate::LinkRewrite> {
+            if !url.starts_with("app:") {
+                return None;
+            }
+            Some(match kind {
+                crate::LinkKind::Image => crate::LinkRewrite::new("http://img.test/chart.png"),
+                crate::LinkKind::Link => {
+                    crate::LinkRewrite::app(url).with_attribute("data-px-link", "artifact")
+                }
+            })
+        }
+    }
+
+    fn render_with(src: &str, resolver: &AppResolver) -> String {
+        let blocks = children_with_resolver::<Ssr>(src, default_options(), Some(resolver));
+        let root = SsrElement::new("div");
+        for block in &blocks {
+            root.append_child(block);
+        }
+        root.html_string()
+    }
+
+    #[test]
+    fn app_links_keep_their_url_and_get_no_external_attributes() {
+        let html = render_with("[open](app:artifact/1)", &AppResolver);
+        assert!(html.contains(r#"href="app:artifact/1""#));
+        assert!(html.contains(r#"data-px-link="artifact""#));
+        assert!(!html.contains("target="));
+        assert!(!html.contains("rel="));
+    }
+
+    #[test]
+    fn image_urls_can_be_rewritten() {
+        let html = render_with("![chart](app:artifact/1)", &AppResolver);
+        assert!(html.contains(r#"src="http://img.test/chart.png""#));
+        assert!(!html.contains("app:"));
+    }
+
+    #[test]
+    fn resolved_auto_links_still_get_external_attributes() {
+        struct HttpResolver;
+        impl crate::LinkResolver for HttpResolver {
+            fn resolve(&self, _: crate::LinkKind, _: &str) -> Option<crate::LinkRewrite> {
+                Some(crate::LinkRewrite::new("https://example.com"))
+            }
+        }
+        let blocks =
+            children_with_resolver::<Ssr>("[open](app:x)", default_options(), Some(&HttpResolver));
+        let root = SsrElement::new("div");
+        for block in &blocks {
+            root.append_child(block);
+        }
+        let html = root.html_string();
+        assert!(html.contains(r#"href="https://example.com""#));
+        assert!(html.contains("target="));
     }
 
     #[test]
